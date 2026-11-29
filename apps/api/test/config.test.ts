@@ -731,7 +731,7 @@ describe('loadConfig', () => {
       POSTGRES_PASSWORD: 'p@ss:w/rd?',
     } as NodeJS.ProcessEnv);
     expect(config.databaseUrl).toBe(
-      'postgresql://feaslyadmin:p%40ss%3Aw%2Frd%3F@feasly-dev-pg-abc.postgres.database.azure.com:5432/feasly?sslmode=require',
+      'postgresql://feaslyadmin:p%40ss%3Aw%2Frd%3F@feasly-dev-pg-abc.postgres.database.azure.com:5432/feasly?sslmode=verify-full',
     );
   });
 

@@ -2191,12 +2191,6 @@ function buildTaxConfig(e: {
 type ParsedEnv = z.infer<typeof EnvSchema>;
 
 /**
- * Prefer an explicit DATABASE_URL; otherwise compose one from the POSTGRES_*
- * pieces the Azure Function App provides (password via Key Vault reference —
- * URL-encoded here so special characters can't break parsing). Azure Postgres
- * requires TLS, hence sslmode=require on the composed form.
- */
-/**
  * Localhost origins the dev server (`ng serve`, port 4200) runs on. These are
  * added to the CORS allowlist ONLY when NODE_ENV=development (HRD-01) — never
  * in staging/production, and never in test (tests set CORS_ORIGINS explicitly).
@@ -2222,7 +2216,11 @@ function resolveCorsOrigins(e: ParsedEnv): readonly string[] {
  * Prefer an explicit DATABASE_URL; otherwise compose one from the POSTGRES_*
  * pieces the Azure Function App provides (password via Key Vault reference —
  * URL-encoded here so special characters can't break parsing). Azure Postgres
- * requires TLS, hence sslmode=require on the composed form.
+ * requires TLS, hence sslmode=verify-full on the composed form: encrypt AND
+ * verify the server certificate against Node's default CA store (Azure's
+ * chain is publicly trusted). pg 8.x already treats `require` as
+ * `verify-full` but warns on every pool; the next pg major switches to libpq
+ * semantics where `require` skips certificate checks (#1012).
  */
 function resolveDatabaseUrl(e: ParsedEnv): string {
   if (e.DATABASE_URL && e.DATABASE_URL.length > 0) {
@@ -2237,7 +2235,7 @@ function resolveDatabaseUrl(e: ParsedEnv): string {
     );
   }
   const password = encodeURIComponent(e.POSTGRES_PASSWORD as string);
-  return `postgresql://${e.POSTGRES_USER}:${password}@${e.POSTGRES_HOST}:5432/${e.POSTGRES_DB}?sslmode=require`;
+  return `postgresql://${e.POSTGRES_USER}:${password}@${e.POSTGRES_HOST}:5432/${e.POSTGRES_DB}?sslmode=verify-full`;
 }
 
 /**

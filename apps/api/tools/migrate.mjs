@@ -4,8 +4,9 @@
  * The connection string comes from DATABASE_URL, or — like the API config —
  * is composed from POSTGRES_HOST / POSTGRES_DB / POSTGRES_USER /
  * POSTGRES_PASSWORD (password URL-encoded; Azure Postgres needs
- * sslmode=require). cd.yml supplies the pieces from Key Vault + discovery
- * and runs this before the Functions deploy.
+ * TLS: sslmode=verify-full — encrypt AND verify the certificate, see
+ * tools/db-url.mjs and #1012). cd.yml supplies the pieces from Key Vault +
+ * discovery and runs this before the Functions deploy.
  *
  * Run: `npm run db:migrate --workspace @feasly/api`
  *
