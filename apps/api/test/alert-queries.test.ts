@@ -35,10 +35,15 @@ interface Criterion {
   metricMeasureColumn: string | undefined;
 }
 
-/** Extract each `{ … criterionType: … }` object (brace-balanced) from Bicep source. */
+/**
+ * Extract each `{ … timeAggregation: … }` criterion object (brace-balanced)
+ * from Bicep source. Anchors on `timeAggregation`, which every criterion
+ * carries — not `criterionType`, which is invalid on scheduledQueryRules
+ * conditions (BCP037, #1016).
+ */
 function extractCriteria(source: string): Criterion[] {
   const out: Criterion[] = [];
-  const marker = /criterionType\s*:/g;
+  const marker = /timeAggregation\s*:/g;
   let m: RegExpExecArray | null;
   while ((m = marker.exec(source)) !== null) {
     // Walk back to the opening brace of the enclosing object.
@@ -127,14 +132,23 @@ describe('scheduled-query alert criteria (#767)', () => {
     }
   });
 
+  it('scheduledQueryRules conditions carry no criterionType (#1016)', () => {
+    // `criterionType` belongs to metric alerts; on a scheduledQueryRules
+    // Condition it triggers BCP037 and the API drops it, so what-if shows
+    // a permanent Modify on every log alert.
+    const offenders = all
+      .filter(({ c }) => c.query !== undefined && /\bcriterionType\s*:/.test(c.body))
+      .map(({ file, c }) => ({ file, query: c.query }));
+    expect(offenders).toEqual([]);
+  });
+
   describe('checker self-test', () => {
     const wrap = (props: string) => `criteria: {\n  allOf: [\n    {\n${props}\n    }\n  ]\n}`;
 
     it('flags summarize count() with Count and no measure column', () => {
       const [c] = extractCriteria(
         wrap(
-          "      criterionType: 'StaticThresholdCriterion'\n" +
-            "      query: 'AppTraces | where Message contains \"x\" | summarize count()'\n" +
+          "      query: 'AppTraces | where Message contains \"x\" | summarize count()'\n" +
             "      timeAggregation: 'Count'\n" +
             '      failingPeriods: {\n        numberOfEvaluationPeriods: 1\n      }',
         ),
@@ -145,8 +159,7 @@ describe('scheduled-query alert criteria (#767)', () => {
     it('accepts summarize count() with metricMeasureColumn + Total', () => {
       const [c] = extractCriteria(
         wrap(
-          "      criterionType: 'StaticThresholdCriterion'\n" +
-            "      query: 'AppTraces | summarize count()'\n" +
+          "      query: 'AppTraces | summarize count()'\n" +
             "      metricMeasureColumn: 'count_'\n" +
             "      timeAggregation: 'Total'",
         ),
@@ -157,8 +170,7 @@ describe('scheduled-query alert criteria (#767)', () => {
     it('accepts a raw-row query with Count', () => {
       const [c] = extractCriteria(
         wrap(
-          "      criterionType: 'StaticThresholdCriterion'\n" +
-            "      query: 'AppTraces | where Message contains \"x\"'\n" +
+          "      query: 'AppTraces | where Message contains \"x\"'\n" +
             "      timeAggregation: 'Count'",
         ),
       );
@@ -168,8 +180,7 @@ describe('scheduled-query alert criteria (#767)', () => {
     it('flags Total aggregation without a measure column', () => {
       const [c] = extractCriteria(
         wrap(
-          "      criterionType: 'StaticThresholdCriterion'\n" +
-            "      query: 'AppTraces'\n" +
+          "      query: 'AppTraces'\n" +
             "      timeAggregation: 'Total'",
         ),
       );

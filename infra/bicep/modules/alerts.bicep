@@ -90,7 +90,6 @@ resource http5xxAlert 'Microsoft.Insights/scheduledQueryRules@2021-08-01' = {
     criteria: {
       allOf: [
         {
-          criterionType: 'StaticThresholdCriterion'
           query: 'AppRequests | where TimeGenerated > ago(5m) | where ResultCode startswith "5"'
           timeAggregation: 'Count'
           operator: 'GreaterThan'
@@ -137,7 +136,6 @@ resource timerScheduleMonitorAlert 'Microsoft.Insights/scheduledQueryRules@2021-
     criteria: {
       allOf: [
         {
-          criterionType: 'StaticThresholdCriterion'
           query: 'AppExceptions | where TimeGenerated > ago(15m) | where ProblemId contains "StorageScheduleMonitor" or OuterMessage contains "Could not create BlobContainer"'
           timeAggregation: 'Count'
           operator: 'GreaterThan'
@@ -180,7 +178,6 @@ resource emailSendFailureAlert 'Microsoft.Insights/scheduledQueryRules@2021-08-0
     criteria: {
       allOf: [
         {
-          criterionType: 'StaticThresholdCriterion'
           query: 'AppTraces | where TimeGenerated > ago(15m) | where Message contains "email.send-failed"'
           timeAggregation: 'Count'
           operator: 'GreaterThan'
@@ -227,7 +224,6 @@ resource backupCheckProbeAlert 'Microsoft.Insights/scheduledQueryRules@2021-08-0
     criteria: {
       allOf: [
         {
-          criterionType: 'StaticThresholdCriterion'
           query: 'AppTraces | where TimeGenerated > ago(15m) | where Message contains "backup-check-timer: PROBE FAILED"'
           timeAggregation: 'Count'
           operator: 'GreaterThan'
