@@ -9,6 +9,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   NEIGHBOURHOOD_PROVIDER_NAMES,
+  NeighbourhoodSourceError,
   type AmenityRecord,
   type NeighbourhoodProvider,
   type NeighbourhoodProviders,
@@ -17,6 +18,8 @@ import {
 import { createDrizzleNeighbourhoodDataStore } from '../src/services/neighbourhood-data/neighbourhood-data.store';
 import {
   createNeighbourhoodRefreshService,
+  ERROR_DETAIL_MAX_LENGTH,
+  errorDetail,
   isProviderDue,
   lastScheduledBoundary,
   type NeighbourhoodRefreshEvent,
@@ -107,6 +110,56 @@ describe('neighbourhood refresh job (#773)', () => {
 
   const schoolNames = async () =>
     (await testDb.rows<{ name: string }>('select name from schools order by id')).map((r) => r.name);
+
+  it('#1020: a failure logs and stores a sanitized, capped error detail', async () => {
+    const warnings: string[] = [];
+    const store = createDrizzleNeighbourhoodDataStore({ db: testDb.db });
+    const providers = {
+      schoolDirectory: {
+        implementation: 'free-public',
+        fetchAll: async () => {
+          throw new NeighbourhoodSourceError('Overpass: request failed: HTTP 406');
+        },
+      },
+      schoolDesignation: none(),
+      schoolRatings: none(),
+      reviews: none(),
+      amenities: none(),
+      commute: none(),
+    } as unknown as NeighbourhoodProviders;
+    const service = createNeighbourhoodRefreshService({
+      providers,
+      store,
+      refreshDayOfMonth: 1,
+      alertAfterFailureDays: 3,
+      clock: () => clockNow,
+      logWarning: (m) => warnings.push(m),
+    });
+    const result = await service.refreshNow('school-directory');
+    // The telemetry event keeps the class name only.
+    expect(result).toMatchObject({ outcome: 'failed', error: 'NeighbourhoodSourceError' });
+    expect((await store.getState('school-directory'))?.lastError).toBe(
+      'NeighbourhoodSourceError: Overpass: request failed: HTTP 406',
+    );
+    expect(warnings).toEqual([
+      'neighbourhood-refresh: school-directory (free-public) failed: ' +
+        'NeighbourhoodSourceError: Overpass: request failed: HTTP 406 (consecutive=1); previous data kept',
+    ]);
+  });
+
+  it('#1020: errorDetail redacts URLs and emails, collapses control characters, and caps length', () => {
+    expect(errorDetail(new Error('Socrata request failed: 503'))).toBe('Error: Socrata request failed: 503');
+    expect(
+      errorDetail(new Error('failed GET https://x.example/r.json?$$app_token=abc123 for a@b.example\n\tnext')),
+    ).toBe('Error: failed GET [url] for [email] next');
+    const abort = Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+    expect(errorDetail(abort)).toBe('AbortError: This operation was aborted');
+    expect(errorDetail(new Error(''))).toBe('Error');
+    expect(errorDetail('a string')).toBe('UnknownError');
+    const long = errorDetail(new Error('x'.repeat(1_000)));
+    expect(long).toHaveLength(ERROR_DETAIL_MAX_LENGTH);
+    expect(long.endsWith('…')).toBe(true);
+  });
 
   it('AC1: writes a snapshot, re-runs idempotently, and keeps old data on failure', async () => {
     const service = makeService();

@@ -48,6 +48,12 @@ vertex. Defaults (City of Calgary open data):
 A category that comes back empty fails the whole amenities refresh, so a
 broken dataset never prunes that category's rows.
 
+Amenity requests use their own per-request timeout,
+`NEIGHBOURHOOD_AMENITIES_HTTP_TIMEOUT_MS` (default 90 s), not the shared
+`NEIGHBOURHOOD_HTTP_TIMEOUT_MS` (15 s). The geometry datasets are large: Parks
+Sites is ~14 MB filtered and Pathways ~12 MB, and a cold Socrata response took
+22–41 s (#1020).
+
 **Tree cover.** One reserved `tree-cover` row per established community
 (#690), located at its centre (Community Points): City public trees
 (`NEIGHBOURHOOD_PUBLIC_TREES_DATASET_ID`, counted per community) per hectare
@@ -85,6 +91,12 @@ a tree-cover row (non-established or unknown) answer 404.
 - **One ops alert** (`neighbourhood_data_failed`) once a provider has been
   failing for `NEIGHBOURHOOD_ALERT_AFTER_FAILURE_DAYS` (default 3) days, and
   one all-clear once nothing is failing.
+- **Diagnosable failures (#1020):** the warning trace and
+  `neighbourhood_refresh_state.last_error` hold `<error class>: <message>`,
+  e.g. `NeighbourhoodSourceError: Socrata kami-qbfh: timed out after 90000 ms`
+  or `… Overpass: request failed: HTTP 406`. The message names the source and
+  dataset. URLs and email addresses are redacted, and the text is capped at
+  240 characters. The telemetry event's `error` keeps only the class name.
 
 ## Refresh now (admin)
 
@@ -137,8 +149,9 @@ the `schools` table (public, free, ungated; never an outside call). The
 Every field keeps its source in `data.sources`; responses return it per
 field plus the notices for each source used (City OGL, Alberta OGL,
 © OpenStreetMap contributors / ODbL). Phone numbers and emails are never
-stored. If any source fails (Overpass is often slow — it has its own
-`NEIGHBOURHOOD_OSM_HTTP_TIMEOUT_MS`), the refresh fails, the previous
+stored. The Overpass query is sent as a form-encoded POST: public instances
+reject the long GET `?data=` form (#1020). If any source fails (Overpass is
+often slow, so it has its own `NEIGHBOURHOOD_OSM_HTTP_TIMEOUT_MS`), the refresh fails, the previous
 directory stays, and the next daily tick retries.
 
 ## School designations (#775)

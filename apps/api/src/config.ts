@@ -470,6 +470,10 @@ const EnvSchema = z.object({
   NEIGHBOURHOOD_COMMUTE_DESTINATION_LAT: z.coerce.number().min(-90).max(90).default(51.0453),
   NEIGHBOURHOOD_COMMUTE_DESTINATION_LNG: z.coerce.number().min(-180).max(180).default(-114.0581),
   NEIGHBOURHOOD_HTTP_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
+  // #1020: the amenities provider's own per-request timeout. Its geometry
+  // datasets are large (Parks Sites ~14 MB filtered, Pathways ~12 MB) and a
+  // cold Socrata response took 22-41 s, past the shared 15 s above.
+  NEIGHBOURHOOD_AMENITIES_HTTP_TIMEOUT_MS: z.coerce.number().int().positive().default(90_000),
   // Upper bound on rows fetched per dataset in one refresh.
   NEIGHBOURHOOD_MAX_ROWS: z.coerce.number().int().positive().default(50_000),
   // Monthly schedule: a provider is due once its last success predates
@@ -1815,6 +1819,8 @@ export interface NeighbourhoodDataConfig {
     readonly lng: number;
   };
   readonly httpTimeoutMs: number;
+  /** #1020: per-request timeout for the amenities provider (large geometry datasets). */
+  readonly amenitiesHttpTimeoutMs: number;
   readonly maxRows: number;
   /** Day of the month (UTC) each provider becomes due. */
   readonly refreshDayOfMonth: number;
@@ -2498,6 +2504,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
         lng: e.NEIGHBOURHOOD_COMMUTE_DESTINATION_LNG,
       },
       httpTimeoutMs: e.NEIGHBOURHOOD_HTTP_TIMEOUT_MS,
+      amenitiesHttpTimeoutMs: e.NEIGHBOURHOOD_AMENITIES_HTTP_TIMEOUT_MS,
       maxRows: e.NEIGHBOURHOOD_MAX_ROWS,
       refreshDayOfMonth: e.NEIGHBOURHOOD_REFRESH_DAY_OF_MONTH,
       alertAfterFailureDays: e.NEIGHBOURHOOD_ALERT_AFTER_FAILURE_DAYS,
