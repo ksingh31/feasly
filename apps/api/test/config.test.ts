@@ -345,6 +345,7 @@ describe('loadConfig', () => {
         communityStructures: ['INNER CITY', '1950s', '1960s/1970s'],
         commuteDestination: { name: 'Downtown', lat: 51.0453, lng: -114.0581 },
         httpTimeoutMs: 15_000,
+        amenitiesHttpTimeoutMs: 90_000,
         maxRows: 50_000,
         refreshDayOfMonth: 1,
         alertAfterFailureDays: 3,

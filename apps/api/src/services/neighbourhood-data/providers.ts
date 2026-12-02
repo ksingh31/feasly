@@ -163,8 +163,72 @@ function noneProvider<TRecord>(): NeighbourhoodProvider<TRecord, 'none'> {
 
 export type FetchLike = (
   url: string,
-  init: { signal: AbortSignal; headers: Record<string, string> },
+  init: {
+    signal: AbortSignal;
+    headers: Record<string, string>;
+    /** Omitted → GET. */
+    method?: 'GET' | 'POST';
+    body?: string;
+  },
 ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+
+const USER_AGENT = 'feasly-neighbourhood-refresh/1.0';
+
+/**
+ * #1020: an outside source call failed. The message names the source and
+ * dataset plus the HTTP status / timeout — never a URL (no query strings or
+ * keys) and never row data — so the refresh can log and store it.
+ */
+export class NeighbourhoodSourceError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'NeighbourhoodSourceError';
+  }
+}
+
+function isAbort(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError');
+}
+
+/**
+ * Runs one request with a timeout; any transport failure becomes a
+ * NeighbourhoodSourceError labelled with `source` (e.g. "Socrata kami-qbfh").
+ */
+async function requestJson(
+  fetchImpl: FetchLike,
+  source: string,
+  url: string,
+  timeoutMs: number,
+  init: { headers: Record<string, string>; method?: 'GET' | 'POST'; body?: string },
+): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    let res: Awaited<ReturnType<FetchLike>>;
+    try {
+      res = await fetchImpl(url, { ...init, signal: controller.signal });
+    } catch (error) {
+      if (isAbort(error) || controller.signal.aborted) {
+        throw new NeighbourhoodSourceError(`${source}: timed out after ${timeoutMs} ms`, { cause: error });
+      }
+      const kind = error instanceof Error ? error.name || 'Error' : 'UnknownError';
+      const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+      const suffix = typeof code === 'string' && /^[A-Z_]{2,40}$/.test(code) ? ` ${code}` : '';
+      throw new NeighbourhoodSourceError(`${source}: network error (${kind}${suffix})`, { cause: error });
+    }
+    if (!res.ok) throw new NeighbourhoodSourceError(`${source}: request failed: HTTP ${res.status}`);
+    try {
+      return await res.json();
+    } catch (error) {
+      if (isAbort(error) || controller.signal.aborted) {
+        throw new NeighbourhoodSourceError(`${source}: timed out after ${timeoutMs} ms`, { cause: error });
+      }
+      throw new NeighbourhoodSourceError(`${source}: response was not valid JSON`, { cause: error });
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export interface SocrataClientDeps {
   readonly socrataBaseUrl: string;
@@ -194,22 +258,14 @@ export function createSocrataRowsFetcher(deps: SocrataClientDeps): SocrataRowsFe
     if (query.select) url += `&$select=${encodeURIComponent(query.select)}`;
     if (query.where) url += `&$where=${encodeURIComponent(query.where)}`;
     if (query.group) url += `&$group=${encodeURIComponent(query.group)}`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), httpTimeoutMs);
-    try {
-      const res = await fetchImpl(url, {
-        signal: controller.signal,
-        headers: { Accept: 'application/json', 'user-agent': 'feasly-neighbourhood-refresh/1.0' },
-      });
-      if (!res.ok) throw new Error(`Socrata request failed: ${res.status}`);
-      const body = await res.json();
-      if (!Array.isArray(body)) throw new Error('Socrata response was not an array');
-      return body.filter(
-        (row): row is Record<string, unknown> => typeof row === 'object' && row !== null,
-      );
-    } finally {
-      clearTimeout(timer);
-    }
+    const source = `Socrata ${datasetId}`;
+    const body = await requestJson(fetchImpl, source, url, httpTimeoutMs, {
+      headers: { Accept: 'application/json', 'user-agent': USER_AGENT },
+    });
+    if (!Array.isArray(body)) throw new NeighbourhoodSourceError(`${source}: response was not an array`);
+    return body.filter(
+      (row): row is Record<string, unknown> => typeof row === 'object' && row !== null,
+    );
   };
 }
 
@@ -256,29 +312,27 @@ export interface OverpassClientDeps {
 export function createOverpassFetcher(deps: OverpassClientDeps): OverpassFetcher {
   const fetchImpl: FetchLike = deps.fetchImpl ?? (fetch as unknown as FetchLike);
   return async (query) => {
-    const url = `${deps.overpassUrl}?data=${encodeURIComponent(query)}`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), deps.httpTimeoutMs);
-    try {
-      const res = await fetchImpl(url, {
-        signal: controller.signal,
-        headers: { Accept: 'application/json', 'user-agent': 'feasly-neighbourhood-refresh/1.0' },
-      });
-      if (!res.ok) throw new Error(`Overpass request failed: ${res.status}`);
-      const body = (await res.json()) as { elements?: unknown };
-      if (typeof body !== 'object' || body === null || !Array.isArray(body.elements)) {
-        throw new Error('Overpass response had no elements array');
-      }
-      return body.elements.filter(
-        (el): el is OsmElement =>
-          typeof el === 'object' &&
-          el !== null &&
-          typeof (el as OsmElement).type === 'string' &&
-          typeof (el as OsmElement).id === 'number',
-      );
-    } finally {
-      clearTimeout(timer);
+    // #1020: POST the query as a form body. The public Overpass instances
+    // reject the long GET `?data=` form (406/502/504); POST answers 200.
+    const body = (await requestJson(fetchImpl, 'Overpass', deps.overpassUrl, deps.httpTimeoutMs, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'content-type': 'application/x-www-form-urlencoded',
+        'user-agent': USER_AGENT,
+      },
+      body: new URLSearchParams({ data: query }).toString(),
+    })) as { elements?: unknown } | null;
+    if (typeof body !== 'object' || body === null || !Array.isArray(body.elements)) {
+      throw new NeighbourhoodSourceError('Overpass: response had no elements array');
     }
+    return body.elements.filter(
+      (el): el is OsmElement =>
+        typeof el === 'object' &&
+        el !== null &&
+        typeof (el as OsmElement).type === 'string' &&
+        typeof (el as OsmElement).id === 'number',
+    );
   };
 }
 
@@ -607,6 +661,13 @@ export function createNeighbourhoodProviders(
     maxRows: config.maxRows,
     ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
   });
+  // #1020: the amenity datasets carry large geometries; their own timeout.
+  const amenityFetchRows = createSocrataRowsFetcher({
+    socrataBaseUrl: config.socrataBaseUrl,
+    httpTimeoutMs: config.amenitiesHttpTimeoutMs,
+    maxRows: config.maxRows,
+    ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+  });
   const p = config.providers;
   const schoolDeps: SchoolDirectoryProviderDeps = {
     fetchRows,
@@ -644,7 +705,7 @@ export function createNeighbourhoodProviders(
     amenities:
       p.amenities === 'calgary-open-data'
         ? createCalgaryAmenitiesProvider({
-            fetchRows,
+            fetchRows: amenityFetchRows,
             categories: config.amenityCategories,
             communityPointsDatasetId: config.communityPointsDatasetId,
             communityBoundariesDatasetId: config.communityBoundariesDatasetId,

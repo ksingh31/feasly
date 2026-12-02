@@ -164,6 +164,31 @@ function errorName(error: unknown): string {
   return error instanceof Error ? error.name || error.constructor.name : 'UnknownError';
 }
 
+/** #1020: longest error detail kept in `lastError` and the warning. */
+export const ERROR_DETAIL_MAX_LENGTH = 240;
+
+/**
+ * #1020: `<name>: <message>` for logs and `lastError`, so a failure can be
+ * diagnosed from telemetry (HTTP status, which dataset/endpoint). The message
+ * is sanitized — URLs (which may carry query keys) and email addresses are
+ * redacted, control characters and runs of whitespace collapsed — and capped
+ * at ERROR_DETAIL_MAX_LENGTH.
+ */
+export function errorDetail(error: unknown): string {
+  const name = errorName(error);
+  const raw = error instanceof Error ? error.message : '';
+  const message = raw
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[url]')
+    .replace(/[^\s@]+@[^\s@]+\.[^\s@]+/g, '[email]')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const detail = message && message !== name ? `${name}: ${message}` : name;
+  return detail.length > ERROR_DETAIL_MAX_LENGTH
+    ? `${detail.slice(0, ERROR_DETAIL_MAX_LENGTH - 1)}…`
+    : detail;
+}
+
 export function createNeighbourhoodRefreshService(
   deps: NeighbourhoodRefreshServiceDeps,
 ): NeighbourhoodRefreshService {
@@ -267,6 +292,7 @@ export function createNeighbourhoodRefreshService(
       };
       return { result, recovered: previous?.alertedAt != null };
     } catch (error) {
+      const detail = errorDetail(error);
       const consecutiveFailures = (previous?.consecutiveFailures ?? 0) + 1;
       const firstFailureAt = previous?.firstFailureAt ?? startedAt;
       let alertedAt = previous?.alertedAt ?? null;
@@ -290,10 +316,10 @@ export function createNeighbourhoodRefreshService(
         consecutiveFailures,
         alertedAt,
         lastRowsChanged: 0,
-        lastError: errorName(error),
+        lastError: detail,
       });
       logWarning(
-        `neighbourhood-refresh: ${name} (${implementation}) failed: ${errorName(error)} ` +
+        `neighbourhood-refresh: ${name} (${implementation}) failed: ${detail} ` +
           `(consecutive=${consecutiveFailures}); previous data kept`,
       );
       const result: ProviderRefreshResult = {

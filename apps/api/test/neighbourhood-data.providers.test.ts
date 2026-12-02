@@ -6,8 +6,11 @@ import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config';
 import {
   createNeighbourhoodProviders,
+  createOverpassFetcher,
   createSocrataRowsFetcher,
   isNeighbourhoodProviderName,
+  NeighbourhoodSourceError,
+  osmSchoolsQuery,
   type FetchLike,
 } from '../src/services/neighbourhood-data/providers';
 
@@ -174,7 +177,8 @@ describe('neighbourhood providers — free implementations (#773)', () => {
     expect(JSON.stringify(rows)).not.toMatch(/@|403\)/);
     expect(urls[0]).toBe('https://data.calgary.ca/resource/fd9t-tdn2.json?$limit=50000');
     expect(urls[1]).toBe('https://data.calgary.ca/resource/surr-xmvs.json?$limit=50000');
-    expect(urls[2]).toMatch(/^https:\/\/overpass-api\.de\/api\/interpreter\?data=/);
+    // #1020: the query goes in a POST body, not the URL.
+    expect(urls[2]).toBe('https://overpass-api.de/api/interpreter');
   });
 
   it('amenities: every configured category plus per-community tree cover (#777)', async () => {
@@ -291,6 +295,98 @@ describe('neighbourhood providers — free implementations (#773)', () => {
       fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ error: true }) }),
     });
     await expect(notArray('abcd-1234')).rejects.toThrow(/not an array/);
+  });
+
+  it('#1020: Socrata failures name the dataset and the HTTP status or timeout, never the URL', async () => {
+    const http = createSocrataRowsFetcher({
+      socrataBaseUrl: 'https://data.example',
+      httpTimeoutMs: 1_000,
+      maxRows: 10,
+      fetchImpl: async () => ({ ok: false, status: 503, json: async () => [] }),
+    });
+    const httpError = await http('abcd-1234', { where: "x='secret'" }).catch((e: unknown) => e);
+    expect(httpError).toBeInstanceOf(NeighbourhoodSourceError);
+    expect((httpError as Error).message).toBe('Socrata abcd-1234: request failed: HTTP 503');
+
+    // A fetch that only settles when aborted: the timeout fires and is reported as such.
+    const hanging: FetchLike = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => {
+          const abort = new Error('This operation was aborted');
+          abort.name = 'AbortError';
+          reject(abort);
+        });
+      });
+    const slow = createSocrataRowsFetcher({
+      socrataBaseUrl: 'https://data.example',
+      httpTimeoutMs: 5,
+      maxRows: 10,
+      fetchImpl: hanging,
+    });
+    const timeout = (await slow('kami-qbfh').catch((e: unknown) => e)) as Error;
+    expect(timeout.name).toBe('NeighbourhoodSourceError');
+    expect(timeout.message).toBe('Socrata kami-qbfh: timed out after 5 ms');
+
+    const network = createSocrataRowsFetcher({
+      socrataBaseUrl: 'https://data.example',
+      httpTimeoutMs: 1_000,
+      maxRows: 10,
+      fetchImpl: async () => {
+        throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+      },
+    });
+    const netError = (await network('abcd-1234').catch((e: unknown) => e)) as Error;
+    expect(netError.message).toBe('Socrata abcd-1234: network error (TypeError ECONNRESET)');
+    for (const e of [httpError as Error, timeout, netError]) {
+      expect(e.message).not.toMatch(/https?:|data\.example|secret/);
+    }
+  });
+
+  it('#1020: Overpass query is POSTed as a form body, keeping the UA and timeout', async () => {
+    const calls: Array<{ url: string; init: Parameters<FetchLike>[1] }> = [];
+    const query = osmSchoolsQuery('50.84,-114.32,51.22,-113.85', 90);
+    const fetchOsm = createOverpassFetcher({
+      overpassUrl: 'https://overpass.example/api/interpreter',
+      httpTimeoutMs: 1_000,
+      fetchImpl: async (url, init) => {
+        calls.push({ url, init });
+        return { ok: true, status: 200, json: async () => ({ elements: [{ type: 'node', id: 1 }] }) };
+      },
+    });
+    expect(await fetchOsm(query)).toEqual([{ type: 'node', id: 1 }]);
+    expect(calls).toHaveLength(1);
+    const { url, init } = calls[0]!;
+    expect(url).toBe('https://overpass.example/api/interpreter');
+    expect(init.method).toBe('POST');
+    expect(init.headers['content-type']).toBe('application/x-www-form-urlencoded');
+    expect(init.headers['user-agent']).toBe('feasly-neighbourhood-refresh/1.0');
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(new URLSearchParams(init.body).get('data')).toBe(query);
+
+    const rejected = createOverpassFetcher({
+      overpassUrl: 'https://overpass.example/api/interpreter',
+      httpTimeoutMs: 1_000,
+      fetchImpl: async () => ({ ok: false, status: 406, json: async () => ({}) }),
+    });
+    await expect(rejected(query)).rejects.toThrow('Overpass: request failed: HTTP 406');
+  });
+
+  it('#1020: amenities requests use their own timeout (NEIGHBOURHOOD_AMENITIES_HTTP_TIMEOUT_MS)', async () => {
+    const env = {
+      ...BASE_ENV,
+      NEIGHBOURHOOD_HTTP_TIMEOUT_MS: '60000',
+      NEIGHBOURHOOD_AMENITIES_HTTP_TIMEOUT_MS: '5',
+    } as NodeJS.ProcessEnv;
+    const config = loadConfig(env).neighbourhoodData;
+    expect(config.amenitiesHttpTimeoutMs).toBe(5);
+    const hanging: FetchLike = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+      });
+    const providers = createNeighbourhoodProviders(config, { fetchImpl: hanging });
+    await expect(providers.amenities.fetchAll()).rejects.toThrow(
+      /^Socrata kami-qbfh: timed out after 5 ms$/,
+    );
   });
 
   it('isNeighbourhoodProviderName accepts only the six provider keys', () => {
