@@ -237,6 +237,81 @@ describe('community narrative service (#759)', () => {
     }
   });
 
+  it('#1022: counts failures by reason category in the result and run event', async () => {
+    const provider = scriptedProvider((c) =>
+      c === 'Beltline'
+        ? 'Builds here cost $123,456.'
+        : c === 'Bowness'
+          ? new NarrativeProviderError('LLM API returned HTTP 503 for model m', { status: 503 })
+          : new NarrativeProviderError('LLM API request timed out after 20000ms for model m'),
+    );
+    const { service, events } = makeService(provider, RUN_DAY);
+    const result = await service.runScheduledTick();
+    expect(result).toMatchObject({ attempted: 3, succeeded: 0, failed: 3, stoppedEarly: null });
+    expect(result.failuresByReason).toEqual({
+      quota_429: 0,
+      timeout: 1,
+      provider_error: 1,
+      validation: 1,
+      synthetic: 0,
+      internal_error: 0,
+    });
+    expect(events[0]).toMatchObject({
+      event: 'community_narrative.run',
+      failuresByReason: result.failuresByReason,
+    });
+    // Category only — never narrative text or provider messages.
+    expect(JSON.stringify(events[0])).not.toContain('123,456');
+    expect(JSON.stringify(events[0])).not.toContain('timed out');
+  });
+
+  it('#1022: stops early on quota (429 after N calls) and defers the rest instead of failing them', async () => {
+    await testDb.exec(`
+      INSERT INTO community_stats (slug, name, avg_assessed_value, assessment_count, avg_lot_sqft, refreshed_at) VALUES
+        ('altadore', 'Altadore', 800000, 2000, 5500, '2026-11-01T00:00:00Z'),
+        ('banff-trail', 'Banff Trail', 600000, 1500, 5000, '2026-11-01T00:00:00Z');
+    `);
+    const QUOTA_AFTER = 2;
+    const provider = scriptedProvider((c, call) =>
+      call > QUOTA_AFTER
+        ? new NarrativeProviderError(
+            'LLM API returned HTTP 429 for model openai/gpt-oss-120b: Rate limit reached',
+            { status: 429 },
+          )
+        : GOOD(c),
+    );
+    const { service, events } = makeService(provider, RUN_DAY);
+    const result = await service.runScheduledTick();
+    expect(result).toMatchObject({
+      attempted: QUOTA_AFTER + 1,
+      succeeded: QUOTA_AFTER,
+      failed: 1,
+      deferred: 5 - QUOTA_AFTER - 1,
+      stoppedEarly: 'quota_exhausted',
+    });
+    expect(result.failuresByReason.quota_429).toBe(1);
+    // No calls after the quota response.
+    expect(provider.calls).toBe(QUOTA_AFTER + 1);
+    expect(events[0]).toMatchObject({ stoppedEarly: 'quota_exhausted', deferred: 2 });
+    // Deferred communities have no failed row burned; the next tick resumes.
+    const failedRows = await testDb.rows<{ n: number }>(
+      `select count(*)::int as n from community_narratives where status = 'failed'`,
+    );
+    expect(failedRows[0].n).toBe(1);
+    const ok = scriptedProvider((c) => GOOD(c));
+    const next = await makeService(ok, new Date('2026-12-01T09:00:00Z')).service.runScheduledTick();
+    expect(next).toMatchObject({ attempted: 3, succeeded: 3, failed: 0, stoppedEarly: null });
+  });
+
+  it('#1022: RESOURCE_EXHAUSTED without a 429 status also counts as quota', async () => {
+    const provider = scriptedProvider(
+      () => new NarrativeProviderError('LLM API request failed: RESOURCE_EXHAUSTED'),
+    );
+    const { service } = makeService(provider, RUN_DAY);
+    const result = await service.runScheduledTick();
+    expect(result).toMatchObject({ attempted: 1, failed: 1, deferred: 2, stoppedEarly: 'quota_exhausted' });
+  });
+
   it('AC3: a failed month keeps serving last month; a new community has none', async () => {
     const ok = scriptedProvider((c) => GOOD(c));
     await makeService(ok, new Date('2026-10-31T09:00:00Z')).service.runScheduledTick();

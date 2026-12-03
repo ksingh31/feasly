@@ -15,6 +15,7 @@
  * `community-narrative-timer/index.js`.
  */
 import { createComposition, type AppComposition } from '../index';
+import { formatFailureCounts } from '../services/narrative/narrative-failure';
 
 /** Minimal structural types — no @azure/functions dependency needed. */
 export interface TimerFunctionContext {
@@ -36,7 +37,9 @@ export async function communityNarrativeTimerHandler(
   context.log(
     `community-narrative-timer: tick complete (period=${result.period ?? 'none'} ` +
       `attempted=${result.attempted} succeeded=${result.succeeded} failed=${result.failed} ` +
-      `deferred=${result.deferred} alerted=${result.alerted})`,
+      `deferred=${result.deferred} alerted=${result.alerted} ` +
+      `reasons=${formatFailureCounts(result.failuresByReason)} ` +
+      `stopped=${result.stoppedEarly ?? 'none'})`,
   );
 }
 

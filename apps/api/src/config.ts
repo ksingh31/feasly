@@ -688,14 +688,18 @@ const EnvSchema = z.object({
     .regex(/^(last|[1-9]|1\d|2[0-8])$/, "use 'last' or a day 1-28")
     .default('last'),
   // Daily ticks after the run day that retry failed communities before
-  // one ops alert fires.
-  COMMUNITY_NARRATIVE_RETRY_DAYS: z.coerce.number().int().min(0).max(10).default(3),
+  // one ops alert fires. Default 9 (#1022): the free LLM tier serves ~22
+  // narratives/day, so ~173 communities need 8 daily ticks; run day + 9
+  // retries = 10 ticks ≈ 220 capacity. Arithmetic: docs/ops/community-narratives.md.
+  COMMUNITY_NARRATIVE_RETRY_DAYS: z.coerce.number().int().min(0).max(10).default(9),
   // Comma-separated model list for community narratives; empty = reuse
   // NARRATIVE_MODELS.
   COMMUNITY_NARRATIVE_MODELS: z.string().default(''),
   // Prompt version stamped on every stored narrative (bump on prompt edits).
   COMMUNITY_NARRATIVE_PROMPT_VERSION: z.string().min(1).default('community-v1'),
-  // Cost guard: max LLM generations per timer tick / admin request.
+  // Cost guard: max LLM generations per timer tick / admin request. On the
+  // free tier the provider's daily quota binds first; the tick stops early
+  // on quota and defers the rest (#1022).
   COMMUNITY_NARRATIVE_MAX_PER_RUN: z.coerce.number().int().positive().default(400),
   // Wall-clock budget (ms) for an admin "regenerate all" request; the rest
   // is left 'stale' and finished by the next daily tick.
