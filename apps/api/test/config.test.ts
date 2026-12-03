@@ -411,7 +411,7 @@ describe('loadConfig', () => {
         enabled: true,
         schedule: '0 0 9 * * *',
         runDay: 'last',
-        retryDays: 3,
+        retryDays: 9,
         models: ['gemini-3.8-flash'],
         promptVersion: 'community-v1',
         maxPerRun: 400,

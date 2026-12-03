@@ -23,8 +23,15 @@
  * retry — the same guard + retry as the old per-estimate worker.
  *
  * Telemetry: one `community_narrative.run` JSON log line per tick/admin
- * request with attempted/succeeded/failed counts (App Insights traces).
- * Never logs narrative text or prompts.
+ * request with attempted/succeeded/failed/deferred counts plus failures
+ * by reason category (#1022) (App Insights traces). Never logs narrative
+ * text, prompts, keys, or URLs.
+ *
+ * Quota (#1022): when the provider chain ends on a quota/rate-limit
+ * response (HTTP 429 / RESOURCE_EXHAUSTED on the primary and the fallback),
+ * every further call would fail the same way, so the run stops early and
+ * counts the rest as `deferred` instead of burning them as `failed`. The
+ * next daily tick resumes. Free-tier arithmetic: docs/ops/community-narratives.md.
  */
 import {
   buildCommunityNarrativePrompt,
@@ -41,6 +48,12 @@ import type {
   CommunityNarrativeStore,
   CoveredCommunity,
 } from './community-narrative.store';
+import {
+  classifyNarrativeError,
+  emptyFailureCounts,
+  type NarrativeFailureCounts,
+  type NarrativeFailureReason,
+} from './narrative/narrative-failure';
 import { isSyntheticNarrative } from './narrative/narrative.types';
 import type { NarrativeProvider } from './narrative/narrative.types';
 import type { OpsAlertsService } from './ops-alerts.service';
@@ -53,8 +66,12 @@ export interface CommunityNarrativeRunResult {
   readonly attempted: number;
   readonly succeeded: number;
   readonly failed: number;
-  /** Targets left for a later tick (cost guard / admin time budget). */
+  /** Targets left for a later tick (cost guard / time budget / quota). */
   readonly deferred: number;
+  /** Failed rows by sanitized reason category (#1022); sums to `failed`. */
+  readonly failuresByReason: Readonly<NarrativeFailureCounts>;
+  /** Why the run stopped before the cap, when it did for quota (#1022). */
+  readonly stoppedEarly: 'quota_exhausted' | null;
   /** True when the final-retry ops alert was raised this tick. */
   readonly alerted: boolean;
 }
@@ -142,15 +159,17 @@ export function createCommunityNarrativeService(
     ((event: Record<string, unknown>) => console.info(JSON.stringify(event)));
 
   /**
-   * Generate + validate + store one community narrative. Returns true on
-   * success. Never throws for generation problems — a failure is recorded
-   * on the row so the rest of the run continues.
+   * Generate + validate + store one community narrative. Returns null on
+   * success, else the failure category. Never throws for generation
+   * problems — a failure is recorded on the row so the rest of the run
+   * continues.
    */
-  async function generateOne(target: Target): Promise<boolean> {
+  async function generateOne(target: Target): Promise<NarrativeFailureReason | null> {
     const { community, period } = target;
     const facts = factsFor(community);
     const prompt = buildCommunityNarrativePrompt(facts);
     let error = 'unknown failure';
+    let reason: NarrativeFailureReason = 'internal_error';
     try {
       // First sample + one repair retry on a validation failure. Provider
       // errors are not retried here: the provider already walks its model
@@ -159,6 +178,7 @@ export function createCommunityNarrativeService(
         const result = await provider.generate(prompt);
         if (provider.synthetic || isSyntheticNarrative(result.text)) {
           error = 'synthetic provider output (no LLM configured)';
+          reason = 'synthetic';
           break;
         }
         const text = ensureNarrativeFooter(result.text);
@@ -172,12 +192,14 @@ export function createCommunityNarrativeService(
             promptVersion: config.promptVersion,
             at: clock(),
           });
-          return true;
+          return null;
         }
         error = `LLM output failed validation: ${validation.violations.join('; ')}`;
+        reason = 'validation';
       }
     } catch (cause) {
       error = sanitizeErrorMessage(cause);
+      reason = classifyNarrativeError(cause);
     }
     try {
       await store.recordFailure({
@@ -196,26 +218,46 @@ export function createCommunityNarrativeService(
         }),
       );
     }
-    return false;
+    return reason;
   }
+
+  type RunCounts = Pick<
+    CommunityNarrativeRunResult,
+    'attempted' | 'succeeded' | 'failed' | 'deferred' | 'failuresByReason' | 'stoppedEarly'
+  >;
 
   async function processTargets(
     targets: readonly Target[],
     deadline: number | null,
-  ): Promise<{ attempted: number; succeeded: number; failed: number; deferred: number }> {
+  ): Promise<RunCounts> {
     const capped = targets.slice(0, config.maxPerRun);
+    const failuresByReason = emptyFailureCounts();
     let attempted = 0;
     let succeeded = 0;
+    let stoppedEarly: RunCounts['stoppedEarly'] = null;
     for (const target of capped) {
       if (deadline !== null && Date.now() >= deadline) break;
       attempted++;
-      if (await generateOne(target)) succeeded++;
+      const reason = await generateOne(target);
+      if (reason === null) {
+        succeeded++;
+        continue;
+      }
+      failuresByReason[reason]++;
+      // The chain only ends on quota after every configured target hit
+      // it: the rest of this run would fail the same way. Defer them.
+      if (reason === 'quota_429') {
+        stoppedEarly = 'quota_exhausted';
+        break;
+      }
     }
     return {
       attempted,
       succeeded,
       failed: attempted - succeeded,
       deferred: targets.length - attempted,
+      failuresByReason,
+      stoppedEarly,
     };
   }
 
@@ -248,6 +290,8 @@ export function createCommunityNarrativeService(
         succeeded: 0,
         failed: 0,
         deferred: 0,
+        failuresByReason: emptyFailureCounts(),
+        stoppedEarly: null,
         alerted: false,
       };
       if (!config.enabled) {
