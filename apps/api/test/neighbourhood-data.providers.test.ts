@@ -371,6 +371,133 @@ describe('neighbourhood providers — free implementations (#773)', () => {
     await expect(rejected(query)).rejects.toThrow('Overpass: request failed: HTTP 406');
   });
 
+  describe('#1023: Overpass retry with backoff + fallback endpoints', () => {
+    const PRIMARY = 'https://overpass.example/api/interpreter';
+    const MIRROR = 'https://mirror.example/api/interpreter';
+    const query = osmSchoolsQuery('50.84,-114.32,51.22,-113.85', 90);
+    const ok = { ok: true, status: 200, json: async () => ({ elements: [{ type: 'node', id: 7 }] }) };
+    const status = (code: number) => ({ ok: false, status: code, json: async () => ({}) });
+    /** Scripted transport: answers in order, records each URL. */
+    function scripted(responses: Array<ReturnType<typeof status> | typeof ok>) {
+      const urls: string[] = [];
+      const fetchImpl: FetchLike = async (url) => {
+        urls.push(url);
+        const next = responses.shift();
+        if (!next) throw new Error('unexpected extra call');
+        return next;
+      };
+      return { urls, fetchImpl };
+    }
+
+    it('502, 502, 200 → succeeds after backing off twice (exponential, jittered)', async () => {
+      const { urls, fetchImpl } = scripted([status(502), status(502), ok]);
+      const delays: number[] = [];
+      const fetchOsm = createOverpassFetcher({
+        overpassUrl: PRIMARY,
+        httpTimeoutMs: 1_000,
+        retryAttempts: 3,
+        retryBaseDelayMs: 1_000,
+        fetchImpl,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+        random: () => 0.5,
+      });
+      expect(await fetchOsm(query)).toEqual([{ type: 'node', id: 7 }]);
+      expect(urls).toEqual([PRIMARY, PRIMARY, PRIMARY]);
+      // retry 0: 50–100% of 1000 → 750 at random=0.5; retry 1: of 2000 → 1500.
+      expect(delays).toEqual([750, 1_500]);
+    });
+
+    it('all 502 → NeighbourhoodSourceError after N attempts, with the status kept', async () => {
+      const { urls, fetchImpl } = scripted([status(502), status(503), status(502)]);
+      const fetchOsm = createOverpassFetcher({
+        overpassUrl: PRIMARY,
+        httpTimeoutMs: 1_000,
+        retryAttempts: 3,
+        retryBaseDelayMs: 10,
+        fetchImpl,
+        sleep: async () => undefined,
+      });
+      const error = await fetchOsm(query).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(NeighbourhoodSourceError);
+      expect((error as NeighbourhoodSourceError).message).toBe(
+        'Overpass: request failed: HTTP 502 (after 3 attempts across 1 endpoint)',
+      );
+      expect((error as NeighbourhoodSourceError).status).toBe(502);
+      expect((error as Error).message).not.toMatch(/https?:/);
+      expect(urls).toHaveLength(3);
+    });
+
+    it('primary exhausted → fallback answers', async () => {
+      const { urls, fetchImpl } = scripted([status(502), status(429), ok]);
+      const fetchOsm = createOverpassFetcher({
+        overpassUrl: PRIMARY,
+        fallbackUrls: [MIRROR],
+        httpTimeoutMs: 1_000,
+        retryAttempts: 2,
+        retryBaseDelayMs: 10,
+        fetchImpl,
+        sleep: async () => undefined,
+      });
+      expect(await fetchOsm(query)).toEqual([{ type: 'node', id: 7 }]);
+      expect(urls).toEqual([PRIMARY, PRIMARY, MIRROR]);
+    });
+
+    it('non-retryable failure (406 / timeout) is not retried on the same endpoint but does fall back', async () => {
+      const { urls, fetchImpl } = scripted([status(406), status(400)]);
+      const fetchOsm = createOverpassFetcher({
+        overpassUrl: PRIMARY,
+        fallbackUrls: [MIRROR],
+        httpTimeoutMs: 1_000,
+        retryAttempts: 3,
+        retryBaseDelayMs: 10,
+        fetchImpl,
+        sleep: async () => {
+          throw new Error('must not back off on a non-retryable status');
+        },
+      });
+      await expect(fetchOsm(query)).rejects.toThrow(
+        'Overpass: request failed: HTTP 400 (after 2 attempts across 2 endpoints)',
+      );
+      expect(urls).toEqual([PRIMARY, MIRROR]);
+    });
+
+    it('config drives the factory: fallback URLs, attempts and base delay', async () => {
+      const env = {
+        ...BASE_ENV,
+        NEIGHBOURHOOD_OSM_OVERPASS_URL: 'https://overpass-primary.example/api/interpreter',
+        NEIGHBOURHOOD_OSM_OVERPASS_FALLBACK_URLS: ' https://overpass-a.example/api/interpreter , https://overpass-b.example/api/interpreter',
+        NEIGHBOURHOOD_OSM_RETRY_ATTEMPTS: '1',
+        NEIGHBOURHOOD_OSM_RETRY_BASE_DELAY_MS: '0',
+      } as NodeJS.ProcessEnv;
+      const config = loadConfig(env).neighbourhoodData;
+      expect(config.osmOverpassFallbackUrls).toEqual([
+        'https://overpass-a.example/api/interpreter',
+        'https://overpass-b.example/api/interpreter',
+      ]);
+      expect(loadConfig({ ...BASE_ENV, NEIGHBOURHOOD_OSM_OVERPASS_FALLBACK_URLS: 'none' } as NodeJS.ProcessEnv)
+        .neighbourhoodData.osmOverpassFallbackUrls).toEqual([]);
+      expect(() => loadConfig({ ...BASE_ENV, NEIGHBOURHOOD_OSM_RETRY_ATTEMPTS: '50' } as NodeJS.ProcessEnv)).toThrow();
+      const overpassUrls: string[] = [];
+      const fetchImpl: FetchLike = async (url) => {
+        const key = Object.keys(DATASETS).find((id) => url.includes(`/resource/${id}.json`));
+        if (key) return { ok: true, status: 200, json: async () => (DATASETS as Record<string, unknown>)[key] };
+        overpassUrls.push(url);
+        return url.includes('overpass-b')
+          ? { ok: true, status: 200, json: async () => OVERPASS }
+          : { ok: false, status: 502, json: async () => ({}) };
+      };
+      const providers = createNeighbourhoodProviders(config, { fetchImpl });
+      await providers.schoolDirectory.fetchAll();
+      expect(overpassUrls).toEqual([
+        'https://overpass-primary.example/api/interpreter',
+        'https://overpass-a.example/api/interpreter',
+        'https://overpass-b.example/api/interpreter',
+      ]);
+    });
+  });
+
   it('#1020: amenities requests use their own timeout (NEIGHBOURHOOD_AMENITIES_HTTP_TIMEOUT_MS)', async () => {
     const env = {
       ...BASE_ENV,

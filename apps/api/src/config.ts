@@ -452,6 +452,18 @@ const EnvSchema = z.object({
   // #774: OpenStreetMap Overpass endpoint and the Calgary bounding box
   // (south,west,north,east) queried for amenity=school.
   NEIGHBOURHOOD_OSM_OVERPASS_URL: z.string().url().default('https://overpass-api.de/api/interpreter'),
+  // #1023: public mirrors tried (in order) after the primary is exhausted.
+  // Comma-separated; `none` = no fallback (an empty value means "default").
+  NEIGHBOURHOOD_OSM_OVERPASS_FALLBACK_URLS: z
+    .string()
+    .default('https://overpass.private.coffee/api/interpreter')
+    .transform((raw) => (raw.trim().toLowerCase() === 'none' ? [] : csvToList(raw)))
+    .pipe(z.array(z.string().url())),
+  // #1023: attempts per endpoint when Overpass answers 429/502/503/504, and
+  // the first backoff delay (doubles per retry, 50-100% jitter). Bounded so
+  // the retries add at most a few minutes to the daily tick.
+  NEIGHBOURHOOD_OSM_RETRY_ATTEMPTS: z.coerce.number().int().min(1).max(5).default(3),
+  NEIGHBOURHOOD_OSM_RETRY_BASE_DELAY_MS: z.coerce.number().int().min(0).max(10_000).default(2_000),
   NEIGHBOURHOOD_OSM_BBOX: z
     .string()
     .regex(/^-?\d+(\.\d+)?(,-?\d+(\.\d+)?){3}$/)
@@ -1810,6 +1822,10 @@ export interface NeighbourhoodDataConfig {
   readonly communityPointsDatasetId: string;
   /** #774: OpenStreetMap Overpass endpoint + Calgary bbox (S,W,N,E). */
   readonly osmOverpassUrl: string;
+  /** #1023: Overpass mirrors tried after the primary; retry policy. */
+  readonly osmOverpassFallbackUrls: readonly string[];
+  readonly osmRetryAttempts: number;
+  readonly osmRetryBaseDelayMs: number;
   readonly osmBbox: string;
   readonly osmHttpTimeoutMs: number;
   /** #774: same-school match radius across sources (metres). */
@@ -2497,6 +2513,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
       communityMetricsTtlMs: e.NEIGHBOURHOOD_COMMUNITY_METRICS_TTL_MS,
       communityPointsDatasetId: e.NEIGHBOURHOOD_COMMUNITY_POINTS_DATASET_ID,
       osmOverpassUrl: e.NEIGHBOURHOOD_OSM_OVERPASS_URL,
+      osmOverpassFallbackUrls: e.NEIGHBOURHOOD_OSM_OVERPASS_FALLBACK_URLS,
+      osmRetryAttempts: e.NEIGHBOURHOOD_OSM_RETRY_ATTEMPTS,
+      osmRetryBaseDelayMs: e.NEIGHBOURHOOD_OSM_RETRY_BASE_DELAY_MS,
       osmBbox: e.NEIGHBOURHOOD_OSM_BBOX,
       osmHttpTimeoutMs: e.NEIGHBOURHOOD_OSM_HTTP_TIMEOUT_MS,
       schoolDedupeRadiusM: e.NEIGHBOURHOOD_SCHOOL_DEDUPE_RADIUS_M,
