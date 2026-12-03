@@ -180,9 +180,12 @@ const USER_AGENT = 'feasly-neighbourhood-refresh/1.0';
  * keys) and never row data — so the refresh can log and store it.
  */
 export class NeighbourhoodSourceError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
+  /** #1023: the HTTP status when the source answered non-2xx. */
+  readonly status: number | undefined;
+  constructor(message: string, options?: { cause?: unknown; status?: number }) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'NeighbourhoodSourceError';
+    this.status = options?.status;
   }
 }
 
@@ -216,7 +219,9 @@ async function requestJson(
       const suffix = typeof code === 'string' && /^[A-Z_]{2,40}$/.test(code) ? ` ${code}` : '';
       throw new NeighbourhoodSourceError(`${source}: network error (${kind}${suffix})`, { cause: error });
     }
-    if (!res.ok) throw new NeighbourhoodSourceError(`${source}: request failed: HTTP ${res.status}`);
+    if (!res.ok) {
+      throw new NeighbourhoodSourceError(`${source}: request failed: HTTP ${res.status}`, { status: res.status });
+    }
     try {
       return await res.json();
     } catch (error) {
@@ -305,33 +310,96 @@ export type OverpassFetcher = (query: string) => Promise<readonly OsmElement[]>;
 
 export interface OverpassClientDeps {
   readonly overpassUrl: string;
+  /** #1023: mirrors tried in order once the primary is exhausted. */
+  readonly fallbackUrls?: readonly string[];
   readonly httpTimeoutMs: number;
+  /** #1023: attempts per endpoint for 429/502/503/504 (default 1 = no retry). */
+  readonly retryAttempts?: number;
+  /** #1023: first backoff delay; doubles per retry, with jitter. */
+  readonly retryBaseDelayMs?: number;
   readonly fetchImpl?: FetchLike;
+  /** Injectable for tests (no real sleeps). */
+  readonly sleep?: (ms: number) => Promise<void>;
+  /** Injectable for tests; returns [0, 1). */
+  readonly random?: () => number;
+}
+
+/** #1023: statuses an overloaded Overpass instance answers; worth a retry. */
+const OVERPASS_RETRYABLE_STATUSES: ReadonlySet<number> = new Set([429, 502, 503, 504]);
+
+const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * #1023: exponential backoff with jitter — retry n (0-based) waits between
+ * 50% and 100% of `base * 2^n`.
+ */
+export function overpassBackoffMs(retry: number, baseDelayMs: number, random: number): number {
+  const ceiling = baseDelayMs * 2 ** retry;
+  return Math.round(ceiling / 2 + (ceiling / 2) * random);
+}
+
+function parseOverpassElements(body: unknown): readonly OsmElement[] {
+  const b = body as { elements?: unknown } | null;
+  if (typeof b !== 'object' || b === null || !Array.isArray(b.elements)) {
+    throw new NeighbourhoodSourceError('Overpass: response had no elements array');
+  }
+  return b.elements.filter(
+    (el): el is OsmElement =>
+      typeof el === 'object' &&
+      el !== null &&
+      typeof (el as OsmElement).type === 'string' &&
+      typeof (el as OsmElement).id === 'number',
+  );
 }
 
 export function createOverpassFetcher(deps: OverpassClientDeps): OverpassFetcher {
   const fetchImpl: FetchLike = deps.fetchImpl ?? (fetch as unknown as FetchLike);
+  const sleep = deps.sleep ?? defaultSleep;
+  const random = deps.random ?? Math.random;
+  const attempts = Math.max(1, Math.floor(deps.retryAttempts ?? 1));
+  const baseDelayMs = Math.max(0, deps.retryBaseDelayMs ?? 0);
+  const endpoints = [deps.overpassUrl, ...(deps.fallbackUrls ?? [])];
   return async (query) => {
     // #1020: POST the query as a form body. The public Overpass instances
     // reject the long GET `?data=` form (406/502/504); POST answers 200.
-    const body = (await requestJson(fetchImpl, 'Overpass', deps.overpassUrl, deps.httpTimeoutMs, {
-      method: 'POST',
+    const init = {
+      method: 'POST' as const,
       headers: {
         Accept: 'application/json',
         'content-type': 'application/x-www-form-urlencoded',
         'user-agent': USER_AGENT,
       },
       body: new URLSearchParams({ data: query }).toString(),
-    })) as { elements?: unknown } | null;
-    if (typeof body !== 'object' || body === null || !Array.isArray(body.elements)) {
-      throw new NeighbourhoodSourceError('Overpass: response had no elements array');
+    };
+    // #1023: the public instance answers 502 "at capacity" when overloaded.
+    // Retry those statuses with backoff on each endpoint, then move on to
+    // the next (fallback) endpoint. Timeouts / other failures are not
+    // retried on the same endpoint (bounded tick time) but do fall back.
+    let lastError: unknown;
+    let tries = 0;
+    for (const url of endpoints) {
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        if (attempt > 0) await sleep(overpassBackoffMs(attempt - 1, baseDelayMs, random()));
+        tries++;
+        try {
+          return parseOverpassElements(await requestJson(fetchImpl, 'Overpass', url, deps.httpTimeoutMs, init));
+        } catch (error) {
+          lastError = error;
+          const retryable =
+            error instanceof NeighbourhoodSourceError &&
+            error.status !== undefined &&
+            OVERPASS_RETRYABLE_STATUSES.has(error.status);
+          if (!retryable) break;
+        }
+      }
     }
-    return body.elements.filter(
-      (el): el is OsmElement =>
-        typeof el === 'object' &&
-        el !== null &&
-        typeof (el as OsmElement).type === 'string' &&
-        typeof (el as OsmElement).id === 'number',
+    if (tries === 1) throw lastError;
+    const message = lastError instanceof Error ? lastError.message : 'Overpass: request failed';
+    const status = lastError instanceof NeighbourhoodSourceError ? lastError.status : undefined;
+    // Never a URL in the message (see NeighbourhoodSourceError).
+    throw new NeighbourhoodSourceError(
+      `${message} (after ${tries} attempts across ${endpoints.length} endpoint${endpoints.length === 1 ? '' : 's'})`,
+      { cause: lastError, ...(status === undefined ? {} : { status }) },
     );
   };
 }
@@ -677,7 +745,10 @@ export function createNeighbourhoodProviders(
   };
   const overpass = createOverpassFetcher({
     overpassUrl: config.osmOverpassUrl,
+    fallbackUrls: config.osmOverpassFallbackUrls,
     httpTimeoutMs: config.osmHttpTimeoutMs,
+    retryAttempts: config.osmRetryAttempts,
+    retryBaseDelayMs: config.osmRetryBaseDelayMs,
     ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
   });
   return {

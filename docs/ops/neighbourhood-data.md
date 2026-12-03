@@ -150,7 +150,15 @@ Every field keeps its source in `data.sources`; responses return it per
 field plus the notices for each source used (City OGL, Alberta OGL,
 © OpenStreetMap contributors / ODbL). Phone numbers and emails are never
 stored. The Overpass query is sent as a form-encoded POST: public instances
-reject the long GET `?data=` form (#1020). If any source fails (Overpass is
+reject the long GET `?data=` form (#1020). An overloaded public instance
+answers 429/502/503/504 ("at capacity"); the fetcher retries those up to
+`NEIGHBOURHOOD_OSM_RETRY_ATTEMPTS` times per endpoint (default 3, max 5) with
+exponential backoff from `NEIGHBOURHOOD_OSM_RETRY_BASE_DELAY_MS` (default
+2000 ms, doubling, 50–100% jitter), then tries each mirror in
+`NEIGHBOURHOOD_OSM_OVERPASS_FALLBACK_URLS` (comma-separated, default
+`https://overpass.private.coffee/api/interpreter`; `none` disables). Timeouts
+and other failures are not retried on the same endpoint but do move on to the
+next one (#1023). If any source still fails (Overpass is
 often slow, so it has its own `NEIGHBOURHOOD_OSM_HTTP_TIMEOUT_MS`), the refresh fails, the previous
 directory stays, and the next daily tick retries.
 
