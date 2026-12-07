@@ -40,7 +40,7 @@
     "@feasly/mcp": "^0.1.0",
     "@feasly/zoning": "^0.1.0",
     "drizzle-orm": "^0.45.4",
-    "googleapis": "^182.0.0",
+    "googleapis": "^191.0.0",
     "pg": "^8.23.0",
     "stripe": "^23.0.0",
     "zod": "^4.6.5"
