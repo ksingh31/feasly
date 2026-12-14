@@ -6,7 +6,7 @@
  * RFC 7807 400s for invalid bodies, and the tight lead rate limiter
  * (429 with RATE_LIMITED once the window budget is spent).
  */
-import { describe, expect, it, beforeAll, afterAll } from 'vitest';
+import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest';
 import { createComposition, type AppComposition } from '../src/composition';
 import { createLeadRoute } from '../src/routes/lead.route';
 import { createLeadService } from '../src/services/lead.service';
@@ -14,6 +14,9 @@ import { createDrizzleEstimateStore } from '../src/services/estimate.store';
 import { createDrizzleLeadStore } from '../src/services/lead.store';
 import { createDrizzleMagicLinkStore } from '../src/services/magic-link.store';
 import { createDrizzlePrivacyStore } from '../src/services/privacy.store';
+import { createDrizzleRateLimitStore } from '../src/services/rate-limit.store';
+import { createDrizzleCityDataCacheStore } from '../src/services/city-data-cache.store';
+import { createDrizzleNeighbourhoodDataStore } from '../src/services/neighbourhood-data/neighbourhood-data.store';
 import { isProblemDetails } from '../src/middleware/errors';
 import { createTestDb, type TestDb } from './pglite-db';
 import { eq } from 'drizzle-orm';
@@ -157,6 +160,14 @@ describe('leads through the lead pipeline (PGlite-backed stores)', () => {
   let estimateId: string;
 
   beforeAll(async () => {
+    // Hermetic: no test here may reach the live City API. A refused fetch is
+    // the City-unavailable path, which the email degrades around.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new Error('network disabled in lead.route.test');
+      }),
+    );
     testDb = await createTestDb();
     app = createComposition(TEST_ENV, {
       estimateStore: createDrizzleEstimateStore({ db: testDb.db }),
@@ -166,6 +177,14 @@ describe('leads through the lead pipeline (PGlite-backed stores)', () => {
       // database and every issuance would fail the FK check.
       magicLinkStore: createDrizzleMagicLinkStore({ db: testDb.db }),
       privacyStore: createDrizzlePrivacyStore({ db: testDb.db }),
+      // The rate limiter and the stores behind the magic-link email's
+      // "Schools / Living near this lot" section too. Left on the default
+      // real pool, those reads fail, and the property lookup then fell through
+      // to the live City API, a real network call that flakily exceeded the
+      // 5s test timeout in CI (PR #1030).
+      rateLimitStore: createDrizzleRateLimitStore({ db: testDb.db }),
+      cityDataCacheStore: createDrizzleCityDataCacheStore({ db: testDb.db }),
+      neighbourhoodDataStore: createDrizzleNeighbourhoodDataStore({ db: testDb.db }),
     });
     // Seed one estimate for the lead to attach to (real store path).
     const estimate = await app.estimateRoute.handle({
@@ -180,6 +199,7 @@ describe('leads through the lead pipeline (PGlite-backed stores)', () => {
     estimateId = estimate.estimateId;
   }, 60_000);
   afterAll(async () => {
+    vi.unstubAllGlobals();
     await app.db.close();
     await testDb.close();
   });
