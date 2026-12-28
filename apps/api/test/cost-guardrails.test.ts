@@ -129,3 +129,31 @@ describe('#733 budget thresholds', () => {
     expect(bicep('main.bicep')).not.toContain('subscription-budget.bicep');
   });
 });
+
+describe('#1042 cost doc matches the billed alert rules and storage diagnosis', () => {
+  const doc = read('docs', 'ops', 'cost.md');
+
+  it('alert-rule line counts the same 5-min / 15-min rules alerts.bicep declares', () => {
+    const alerts = bicep('modules/alerts.bicep');
+    const freqs = [...alerts.matchAll(/evaluationFrequency: '(PT\d+M)'/g)].map((m) => m[1]);
+    const n5 = freqs.filter((f) => f === 'PT5M').length;
+    const n15 = freqs.filter((f) => f === 'PT15M').length;
+    expect(n5 + n15).toBe(freqs.length); // a new frequency needs its own cost line
+    expect(n5).toBe(1);
+    expect(alerts).toMatch(/name: '\$\{namePrefix\}-http5xx'[\s\S]*?evaluationFrequency: 'PT5M'/);
+    expect(doc).toContain(`\`http5xx\` (5-min) + ${n15} × 15-min`);
+    const monthly = n5 * 2.0 + n15 * 0.68;
+    expect(doc).toContain(`= **~${monthly.toFixed(1)}**`);
+  });
+
+  it('documents the read-only storage breakdown and the script stays read-only', () => {
+    expect(doc).toContain('bash tools/storage-transactions.sh');
+    const script = read('tools', 'storage-transactions.sh')
+      .split('\n')
+      .filter((l) => !l.trimStart().startsWith('#'))
+      .join('\n');
+    const azCalls = [...script.matchAll(/\baz\s+([a-z]+(?:\s+[a-z]+)*)/g)].map((m) => m[1]);
+    expect(azCalls.length).toBeGreaterThan(0);
+    for (const call of azCalls) expect(call).toMatch(/\b(list|show)$/);
+  });
+});
