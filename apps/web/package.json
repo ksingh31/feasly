@@ -18,7 +18,7 @@
   "description": "Feasly consumer site: Angular 22, static prerender, NGXS state, contract-driven mocks.",
   "devDependencies": {
     "@angular/build": "^22.3.1",
-    "@angular/cli": "^22.3.1",
+    "@angular/cli": "^22.3.2",
     "@angular/compiler-cli": "^22.3.4",
     "@angular/platform-server": "^22.3.4",
     "@angular/ssr": "^22.3.1",
