@@ -68,18 +68,67 @@ of #733: **CA$0.45 month-to-date**.
 | Static Web App (Free) | 0 | 0 | 0 |
 | Function App, Flex Consumption FC1 (2048 MB, max 10) | ~0 (inside the monthly free grant at current traffic) | ~0 | ~0–5 at launch traffic |
 | Postgres Flexible Server | B1ms + 32 GB, 7-day backups: **~0 while the account's 12-month free grant covers it**, ~25 after | B1ms ~25 | B2s + 30-day backups ~55–65 |
-| Storage account (Functions host + deployment) | <1 | <1 | <1 |
+| Storage account (Functions host + deployment) — **observed** Dec 2026, see "Storage transactions" | **~4** (Hot Read ~2.8 + other ops ~1.0) | ~4 | ~4+ (scales with instances, not requests) |
 | Key Vault (standard ops) | <1 | <1 | <1 |
 | Log Analytics + App Insights (≤0.1 GB/day cap; first 5 GB/month free) | 0 (~3 GB/month max at the cap) | 0 | 0 |
-| Scheduled-query alert rules (5, 15-min frequency) | ~1–4 | ~1–4 | ~1–4 |
+| Scheduled-query alert rules — **observed**: ~CA$2.0/month per 5-min rule, ~CA$0.68 per 15-min rule. Bicep: `http5xx` (5-min) + 3 × 15-min = **~4.0** | ~4.0 | ~4.0 | ~4.0 |
+| Out-of-band `feasly-dev-law-daily-cap` alert (15-min, not in Bicep — tracked separately in #1042) | ~0.7 | — | — |
 | Azure Communication Services email | <1 at magic-link volumes | 0 (log provider) | <1 |
 | LLM narrative (external provider, Gemini + Groq fallback) | pennies; capped by #750 | — | capped by #750 |
 | Public status page (Upptime on GitHub Actions + Pages, [status-page.md](status-page.md)) — ~8.6k `/api/health` calls/month, inside the Functions free grant | 0 | — | 0 |
-| **Total** | **~CA$1–6** (fits the CA$10 budget) | not deployed | **~CA$60–75** — above CA$10 |
+| **Total** | **~CA$9 observed** (Dec 2026: CA$7.99 by day 28, projected ~CA$8.9) — **inside CA$10 with ~CA$1 headroom**; the earlier ~CA$1–6 estimate was low | not deployed | **~CA$65–80** — above CA$10 |
+
+Dev's spend is now almost entirely **structural** (storage transactions + alert
+rules ≈ CA$8.8/month at ~500 requests/day); it does not scale with traffic, so
+the 80 % budget notification is expected near the end of each month until the
+storage line is cut. Anything that adds a recurring meter (a new 5-min alert
+rule ≈ CA$2, a new frequent timer) needs a matching saving first.
 
 Only dev exists today. **A prod stack does not fit CA$10/month**: Postgres alone
 exceeds it. Raising the budget is an owner decision (open question 1 on #733);
 nothing in prod is deployed without Karan's approval.
+
+## Storage transactions (#1042)
+
+Observed December 2026 (Cost Management, ActualCost, month to date on day 28),
+storage account `feaslydev…`:
+
+| Meter | CA$ MTD | ≈ operations |
+|---|---|---|
+| Hot Read Operations | 2.64 | ~4–5 M (~2 per second, around the clock) |
+| All Other Operations | 0.93 | — |
+
+The app itself never calls storage (no storage SDK in `apps/api/src`); the
+`tenant-assets` container is unused. Every transaction comes from the
+Functions host and the Flex Consumption platform: timer singleton listener
+locks (14 timers, blob leases), the primary-host lock, timer schedule-monitor
+status blobs (`useMonitor`), host secrets and deployment-package reads on
+instance start. The cost is therefore set by **how long instances stay up and
+how many timers they host**, not by request volume. `job-queue-timer` (every
+5 minutes) and the `/api/health` status-page probe keep an instance warm most
+of the day.
+
+Before changing anything, pin the dominant operation (read-only):
+
+```bash
+bash tools/storage-transactions.sh 24          # per service, by ApiName, last 24 h
+```
+
+How to read it:
+
+- **`GetBlobProperties` / `GetBlob` on `azure-webjobs-hosts/locks/…`** dominate →
+  lock traffic; consolidating timers (fewer listeners) is the lever.
+- **`GetBlob` on `azure-webjobs-hosts/timers/…`** → schedule-monitor status
+  reads; same lever (fewer timers), or `useMonitor: false` on timers that do
+  not need missed-run catch-up.
+- **`GetBlob` on `deployment/…` or `azure-webjobs-secrets/…`** → instance
+  churn (cold starts); a longer `job-queue-timer` interval is the lever, but
+  only if the job-queue latency it implies is acceptable.
+- **Queue/table operations** → host diagnostic events or a trigger we did not
+  expect; inspect before cutting.
+
+Changing the `http5xx` alert to 15 minutes would save ~CA$1.3/month but
+weakens 5xx alert latency, so it is not on this list.
 
 ## Budget (subscription scope — applied once by an Owner)
 
