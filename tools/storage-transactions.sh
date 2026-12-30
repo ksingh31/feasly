@@ -22,10 +22,13 @@ if [ -z "$SA_ID" ]; then
 fi
 # Both ends are explicit: given only --start-time, `az monitor metrics list`
 # ends the window at start + --offset (default 1h), so a 24h run would sum just
-# the first hour (#1046). Computed once so every service shares one window.
-# GNU date first, BSD/macOS date as the fallback.
-END="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-START="$(date -u -d "-${HOURS} hours" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-"${HOURS}"H +%Y-%m-%dT%H:%M:%SZ)"
+# the first hour (#1046). The clock is read once and both ends derive from it,
+# so the window is exactly HOURS long and every service shares it.
+# GNU date (-d @epoch) first, BSD/macOS date (-r epoch) as the fallback.
+iso_utc() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ; }
+NOW="$(date -u +%s)"
+END="$(iso_utc "$NOW")"
+START="$(iso_utc "$((NOW - HOURS * 3600))")"
 
 echo "storage account: ${SA_ID##*/}   window: last ${HOURS}h (${START} → ${END})"
 echo
