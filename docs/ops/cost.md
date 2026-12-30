@@ -114,6 +114,13 @@ Before changing anything, pin the dominant operation (read-only):
 bash tools/storage-transactions.sh 24          # per service, by ApiName, last 24 h
 ```
 
+It prints the exact UTC window, a share per ApiName and a per-service `TOTAL`.
+Sanity check: the blob `TOTAL` for 24 h should be close to the account-level
+`Transactions` daily total (`az monitor metrics list --resource <sa-id>
+--metric Transactions --interval P1D`, ~220k/day in Dec 2026), and a 168 h run
+must never total less than a 24 h run. Before #1046 the script passed no
+`--end-time`, so the CLI summed only the first hour of the window.
+
 How to read it:
 
 - **`GetBlobProperties` / `GetBlob` on `azure-webjobs-hosts/locks/…`** dominate →
