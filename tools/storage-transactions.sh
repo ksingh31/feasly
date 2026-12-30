@@ -20,10 +20,18 @@ if [ -z "$SA_ID" ]; then
   echo "no storage account found in $RG" >&2
   exit 1
 fi
-echo "storage account: ${SA_ID##*/}   window: last ${HOURS}h"
-echo
+# Both ends are explicit: given only --start-time, `az monitor metrics list`
+# ends the window at start + --offset (default 1h), so a 24h run would sum just
+# the first hour (#1046). The clock is read once and both ends derive from it,
+# so the window is exactly HOURS long and every service shares it.
+# GNU date (-d @epoch) first, BSD/macOS date (-r epoch) as the fallback.
+iso_utc() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ; }
+NOW="$(date -u +%s)"
+END="$(iso_utc "$NOW")"
+START="$(iso_utc "$((NOW - HOURS * 3600))")"
 
-START="$(date -u -d "-${HOURS} hours" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-"${HOURS}"H +%Y-%m-%dT%H:%M:%SZ)"
+echo "storage account: ${SA_ID##*/}   window: last ${HOURS}h (${START} → ${END})"
+echo
 
 # Per service (blob/queue/table/file) so "All Other Operations" can be told
 # apart from blob reads; account-level Transactions supports the ApiName split.
@@ -36,6 +44,7 @@ for svc in blobServices queueServices tableServices fileServices; do
     --aggregation Total \
     --interval PT1H \
     --start-time "$START" \
+    --end-time "$END" \
     -o json |
     node -e '
       const hours = Number(process.argv[1]);
@@ -50,9 +59,12 @@ for svc in blobServices queueServices tableServices fileServices; do
           .filter((r) => r.total > 0)
           .sort((a, b) => b.total - a.total);
         if (!rows.length) return console.log("  (none)\n");
+        const sum = rows.reduce((a, r) => a + r.total, 0);
         for (const r of rows)
-          console.log(`  ${r.api.padEnd(32)} ${String(r.total).padStart(10)}  ${(r.total / hours / 3600).toFixed(3)}/s`);
-        console.log("");
+          console.log(
+            `  ${r.api.padEnd(32)} ${String(r.total).padStart(10)}  ${(r.total / hours / 3600).toFixed(3)}/s  ${((100 * r.total) / sum).toFixed(1)}%`,
+          );
+        console.log(`  ${"TOTAL".padEnd(32)} ${String(sum).padStart(10)}  ${(sum / hours / 3600).toFixed(3)}/s\n`);
       });
     ' "$HOURS"
 done

@@ -12,7 +12,9 @@
  *  4. The subscription budget module carries the 50/80/100 % actual and
  *     100 % forecast thresholds.
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -155,5 +157,46 @@ describe('#1042 cost doc matches the billed alert rules and storage diagnosis', 
     const azCalls = [...script.matchAll(/\baz\s+([a-z]+(?:\s+[a-z]+)*)/g)].map((m) => m[1]);
     expect(azCalls.length).toBeGreaterThan(0);
     for (const call of azCalls) expect(call).toMatch(/\b(list|show)$/);
+  });
+});
+
+describe('#1046 storage-transactions.sh queries the whole window', () => {
+  // Stub `az`: records each metrics call and returns 2 hourly points per call.
+  const runWithStubAz = (hours: string) => {
+    const dir = mkdtempSync(join(tmpdir(), 'feasly-az-'));
+    try {
+      const log = join(dir, 'calls');
+      writeFileSync(
+        join(dir, 'az'),
+        [
+          '#!/usr/bin/env bash',
+          'if [ "$1 $2" = "storage account" ]; then echo /subscriptions/s/rg/x/storageAccounts/sa; exit 0; fi',
+          `printf '%s\\n' "$*" >> '${log}'`,
+          'echo \'{"value":[{"timeseries":[{"metadatavalues":[{"name":{"value":"apiname"},"value":"GetBlob"}],"data":[{"total":30},{"total":10}]}]}]}\'',
+        ].join('\n'),
+      );
+      chmodSync(join(dir, 'az'), 0o755);
+      const out = execFileSync('bash', [join(repo, 'tools', 'storage-transactions.sh'), hours], {
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+        encoding: 'utf8',
+      });
+      return { out, calls: readFileSync(log, 'utf8').trim().split('\n') };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  it.each(['24', '168'])('passes --start-time and --end-time %sh apart on every metrics call', (hours) => {
+    const { out, calls } = runWithStubAz(hours);
+    expect(calls).toHaveLength(4); // blob, queue, table, file
+    for (const call of calls) {
+      const start = call.match(/--start-time (\S+)/)?.[1];
+      const end = call.match(/--end-time (\S+)/)?.[1];
+      expect(start, call).toBeDefined();
+      expect(end, call).toBeDefined();
+      expect(Date.parse(end!) - Date.parse(start!)).toBe(Number(hours) * 3600_000);
+    }
+    expect(out).toMatch(/GetBlob\s+40\s/);
+    expect(out).toMatch(/TOTAL\s+40\s/);
   });
 });
