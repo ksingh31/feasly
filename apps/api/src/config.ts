@@ -894,6 +894,10 @@ const EnvSchema = z.object({
   // Shares the SOCRATA_* source with propertyData; its own TTL because the
   // metadata changes at most monthly (24h default, successful fetches only).
   CITY_DATA_FRESHNESS_CACHE_TTL_MS: z.coerce.number().int().positive().default(86_400_000),
+  // #1048: its own Socrata timeout (was PROPERTY_HTTP_TIMEOUT_MS, 15s). A
+  // healthy answer takes ~0.3s; an upstream stall must not hold the landing
+  // trust strip for 16s.
+  CITY_DATA_FRESHNESS_HTTP_TIMEOUT_MS: z.coerce.number().int().positive().default(4_000),
   // --- Billing foundation (story billing/01) ---
   // Karan's decision 2026-09-24: 1% of signed construction contract value
   // (excl. land), config-switchable to flat. The billing ENGINE (charging,
@@ -1509,7 +1513,7 @@ export interface CityDataFreshnessConfig {
   readonly socrataBaseUrl: string;
   /** Property Assessment dataset ID. */
   readonly datasetId: string;
-  /** HTTP timeout for the Socrata metadata request. */
+  /** HTTP timeout for each Socrata request (4s default, #1048). */
   readonly httpTimeoutMs: number;
   /** In-memory cache TTL for SUCCESSFUL metadata fetches (24h default). */
   readonly cacheTtlMs: number;
@@ -2726,7 +2730,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     cityDataFreshness: {
       socrataBaseUrl: e.SOCRATA_BASE_URL,
       datasetId: e.SOCRATA_DATASET_ID,
-      httpTimeoutMs: e.PROPERTY_HTTP_TIMEOUT_MS,
+      httpTimeoutMs: e.CITY_DATA_FRESHNESS_HTTP_TIMEOUT_MS,
       cacheTtlMs: e.CITY_DATA_FRESHNESS_CACHE_TTL_MS,
     },
     billing: {
