@@ -5,7 +5,8 @@
  * tests cover: fresh fetch → "Month Year" from rowsUpdatedAt plus the
  * latest roll_year (#513), 24h cache hit (no second fetch), cache expiry
  * re-fetches, Socrata failure / missing field → null (never throws, never
- * caches failed or partial answers).
+ * caches failed or partial answers), the per-request timeout on a hung
+ * Socrata call and stale-while-error after a prior complete answer (#1048).
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import {
@@ -178,5 +179,115 @@ describe('city-data freshness service', () => {
     const fetchMock = mockHealthy();
     await expect(service.getFreshness()).resolves.toEqual(FULL);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+  describe('hung Socrata call (#1048)', () => {
+    const TIMEOUT_MS = 200;
+
+    /** Resolves when `p` settles or the deadline passes — polls, no fixed sleep. */
+    async function settlesWithin<T>(p: Promise<T>, deadlineMs: number): Promise<{ value?: T; ms: number }> {
+      const started = Date.now();
+      let settled = false;
+      let value: T | undefined;
+      void p.then((v) => {
+        value = v;
+        settled = true;
+      });
+      await vi.waitFor(
+        () => {
+          if (!settled) throw new Error('still pending');
+        },
+        { timeout: deadlineMs, interval: 10 },
+      );
+      return { value, ms: Date.now() - started };
+    }
+
+    it('a fetch that never resolves (and ignores abort) returns nulls within timeout + 500ms', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(() => new Promise(() => undefined)));
+      const svc = createCityDataFreshnessService({ ...CONFIG, httpTimeoutMs: TIMEOUT_MS });
+      const { value, ms } = await settlesWithin(svc.getFreshness(), TIMEOUT_MS + 500);
+      expect(value).toEqual({ refreshedMonth: null, rollYear: null });
+      expect(ms).toBeLessThan(TIMEOUT_MS + 500);
+    });
+
+    it('aborts the request signal when the timeout fires', async () => {
+      const signals: AbortSignal[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockImplementation((_url: string, init: { signal: AbortSignal }) => {
+          signals.push(init.signal);
+          return new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => reject(new Error('aborted')));
+          });
+        }),
+      );
+      const svc = createCityDataFreshnessService({ ...CONFIG, httpTimeoutMs: TIMEOUT_MS });
+      const { value } = await settlesWithin(svc.getFreshness(), TIMEOUT_MS + 500);
+      expect(value).toEqual({ refreshedMonth: null, rollYear: null });
+      expect(signals).toHaveLength(2);
+      expect(signals.every((sig) => sig.aborted)).toBe(true);
+    });
+
+    it('a hang after a prior complete answer serves the previous values', async () => {
+      const svc = createCityDataFreshnessService({ ...CONFIG, httpTimeoutMs: TIMEOUT_MS, cacheTtlMs: 1 });
+      mockHealthy();
+      await expect(svc.getFreshness()).resolves.toEqual(FULL);
+      // Let the 1ms TTL lapse (poll on the clock, no fixed sleep).
+      const t0 = Date.now();
+      await vi.waitFor(() => {
+        if (Date.now() - t0 < 5) throw new Error('ttl not lapsed');
+      });
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(() => new Promise(() => undefined)));
+      const { value } = await settlesWithin(svc.getFreshness(), TIMEOUT_MS + 500);
+      expect(value).toEqual(FULL);
+    });
+  });
+
+  describe('stale-while-error (#1048)', () => {
+    it('after one successful fetch, a failed refresh past the TTL returns the previous values', async () => {
+      vi.useFakeTimers();
+      try {
+        mockHealthy();
+        await expect(service.getFreshness()).resolves.toEqual(FULL);
+        await vi.advanceTimersByTimeAsync(CONFIG.cacheTtlMs + 1);
+        const failing = mockSocrata(null, null);
+        await expect(service.getFreshness()).resolves.toEqual(FULL);
+        expect(failing).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('a partial refresh keeps the newly read field and fills the other from the last answer', async () => {
+      vi.useFakeTimers();
+      try {
+        mockHealthy();
+        await service.getFreshness();
+        await vi.advanceTimersByTimeAsync(CONFIG.cacheTtlMs + 1);
+        // 1793286657 = 2026-10-29 → "October 2026"; roll-year query fails.
+        mockSocrata({ body: { rowsUpdatedAt: 1793286657 } }, null);
+        await expect(service.getFreshness()).resolves.toEqual({
+          refreshedMonth: 'October 2026',
+          rollYear: 2026,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('the stale answer is not re-cached: the next call retries Socrata', async () => {
+      vi.useFakeTimers();
+      try {
+        mockHealthy();
+        await service.getFreshness();
+        await vi.advanceTimersByTimeAsync(CONFIG.cacheTtlMs + 1);
+        mockSocrata(null, null);
+        await service.getFreshness();
+        const fetchMock = mockHealthy();
+        await expect(service.getFreshness()).resolves.toEqual(FULL);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

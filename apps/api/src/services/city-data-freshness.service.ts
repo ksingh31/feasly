@@ -13,10 +13,18 @@
  * - In-memory cache, 24h TTL on fully SUCCESSFUL fetches only (both values
  *   read; config `cityDataFreshness.cacheTtlMs`). Failed or partial fetches
  *   are never cached — the next request retries Socrata immediately.
- * - Never throws: a Socrata failure or a missing/unparseable value
- *   resolves that field to null (`{ refreshedMonth: null, rollYear: null }`) so the route
- *   answers 200 and the frontend shows its honest fallback ("Live City
- *   data") instead of a month it can't verify.
+ * - Each Socrata request is bounded by `httpTimeoutMs` (4s default, #1048):
+ *   the request is aborted AND raced against the deadline, so even a fetch
+ *   that ignores its abort signal cannot hold the route past the timeout.
+ * - Stale-while-error (#1048): the last COMPLETE answer is kept after its
+ *   TTL expires. A later refresh that fails (or answers partially) serves
+ *   that last answer field-by-field instead of nulls; it is not re-cached,
+ *   so the next request still retries Socrata.
+ * - Never throws: with no prior answer, a Socrata failure or a
+ *   missing/unparseable value resolves that field to null
+ *   (`{ refreshedMonth: null, rollYear: null }`) so the route answers 200
+ *   and the frontend shows its honest fallback ("Live City data") instead
+ *   of a month it can't verify.
  * - Fetch-only: no db, no process.env (config arrives via deps).
  */
 import type { CityDataFreshnessConfig } from '../config';
@@ -88,20 +96,33 @@ export function createCityDataFreshnessService(
     `${config.socrataBaseUrl}/resource/${config.datasetId}.json` +
     '?$select=roll_year&$order=roll_year%20DESC&$limit=1';
   let cached: { expires: number; value: CityDataFreshness } | undefined;
+  /** Last complete answer — outlives the TTL; served when a refresh fails. */
+  let lastComplete: CityDataFreshness | undefined;
 
-  /** GET a JSON body; undefined on any transport/HTTP failure (never throws). */
+  /** GET a JSON body; undefined on any transport/HTTP failure or timeout (never throws). */
   async function fetchJson(url: string): Promise<unknown> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), config.httpTimeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(undefined);
+      }, config.httpTimeoutMs);
+    });
+    const request = (async (): Promise<unknown> => {
+      try {
+        const res = await fetch(url, {
+          signal: controller.signal,
+          headers: { Accept: 'application/json' },
+        });
+        if (!res.ok) return undefined;
+        return (await res.json()) as unknown;
+      } catch {
+        return undefined;
+      }
+    })();
     try {
-      const res = await fetch(url, {
-        signal: controller.signal,
-        headers: { Accept: 'application/json' },
-      });
-      if (!res.ok) return undefined;
-      return (await res.json()) as unknown;
-    } catch {
-      return undefined;
+      return await Promise.race([request, deadline]);
     } finally {
       clearTimeout(timer);
     }
@@ -127,8 +148,15 @@ export function createCityDataFreshnessService(
       // serving a stale null for 24h.
       if (value.refreshedMonth !== null && value.rollYear !== null) {
         cached = { expires: now + config.cacheTtlMs, value };
+        lastComplete = value;
+        return value;
       }
-      return value;
+      // Stale-while-error: fill the fields this refresh could not read from
+      // the last complete answer (none yet → nulls, as before).
+      return {
+        refreshedMonth: value.refreshedMonth ?? lastComplete?.refreshedMonth ?? null,
+        rollYear: value.rollYear ?? lastComplete?.rollYear ?? null,
+      };
     },
   };
 }

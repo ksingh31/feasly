@@ -205,7 +205,7 @@ describe('loadConfig', () => {
       cityDataFreshness: {
         socrataBaseUrl: 'https://data.calgary.ca',
         datasetId: '4bsw-nn7w',
-        httpTimeoutMs: 15_000,
+        httpTimeoutMs: 4_000,
         cacheTtlMs: 86_400_000,
       },
       billing: {
